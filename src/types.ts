@@ -42,8 +42,17 @@ export interface DeepgramConfig {
 export type TranscriptionConfig = DeepgramConfig
 
 export interface MicConfig {
+  /**
+   * Browser AEC. Subtracts the default output device's signal from the
+   * mic input, which kills the "system audio gets heard by the mic and
+   * transcribed twice" bleed when users are on speakers. Defaults to
+   * `true` — only turn it off if you know what you're doing.
+   */
   echoCancellation?: boolean
+  /** Chromium noise suppression. Default: `true`. */
   noiseSuppression?: boolean
+  /** Chromium auto gain control. Default: `true`. */
+  autoGainControl?: boolean
   deviceId?: string
 }
 

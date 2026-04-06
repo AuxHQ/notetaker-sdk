@@ -21,6 +21,7 @@ import {
   createChunkRecorder,
   type ChunkRecorder,
 } from './capture/recorder.js'
+import { createMicGate, type MicGate } from './capture/mic-gate.js'
 import { onDeviceChange, onTrackEnded } from './capture/device-watcher.js'
 import {
   checkPermissions as checkPermissionsImpl,
@@ -83,6 +84,7 @@ export function createNoteTaker(config: NoteTakerConfig): NoteTakerInstance {
   let endedAt = 0
   let unwatchDeviceChange: (() => void) | null = null
   let reconnectingMic = false
+  let micGate: MicGate | null = null
 
   const transcripts: Record<Source, TranscriptEvent[]> = {
     system: [],
@@ -134,9 +136,23 @@ export function createNoteTaker(config: NoteTakerConfig): NoteTakerInstance {
     // Use a fresh MediaStream holding only the audio tracks — this matches
     // what the reference implementation does and avoids MediaRecorder picking
     // up any unexpected video tracks from getDisplayMedia.
-    const audioOnly = new MediaStream(stream.getAudioTracks())
+    let recorderInput = new MediaStream(stream.getAudioTracks())
+
+    // If we're starting the mic and system audio is already live, route
+    // the mic through a system-audio-aware gate so remote-party bleed
+    // from the speakers gets ducked before it reaches the recorder.
+    if (
+      source === 'microphone' &&
+      sources.includes('system') &&
+      state.system.stream
+    ) {
+      micGate?.stop()
+      micGate = createMicGate(state.system.stream, recorderInput)
+      recorderInput = micGate.stream
+    }
+
     state[source].recorder = createChunkRecorder(
-      audioOnly,
+      recorderInput,
       buffer => connection.send(buffer),
       chunkIntervalMs,
     )
@@ -164,6 +180,13 @@ export function createNoteTaker(config: NoteTakerConfig): NoteTakerInstance {
     s.connection = null
     stopStream(s.stream)
     s.stream = null
+
+    // Tearing down the mic or system invalidates the gate either way
+    // (the gate holds references to both source streams).
+    if (source === 'microphone' || source === 'system') {
+      micGate?.stop()
+      micGate = null
+    }
   }
 
   async function reconnectMic(): Promise<void> {
@@ -202,9 +225,13 @@ export function createNoteTaker(config: NoteTakerConfig): NoteTakerInstance {
     setStatus('connecting')
 
     try {
-      // Start sources in parallel so the two provider sockets handshake
-      // concurrently and system+mic start streaming at roughly the same time.
-      await Promise.all(sources.map(source => startSource(source)))
+      // Start system first so the mic gate (which needs a live system
+      // stream as its reference) can attach when the mic comes up.
+      // Non-mic/system sources still start in parallel for speed.
+      const ordered: Source[] = []
+      if (sources.includes('system')) ordered.push('system')
+      if (sources.includes('microphone')) ordered.push('microphone')
+      for (const source of ordered) await startSource(source)
 
       if (autoReconnectMic && sources.includes('microphone')) {
         unwatchDeviceChange = onDeviceChange(() => {
