@@ -2,6 +2,10 @@
  * Public types for notetaker-sdk.
  */
 
+import type { MicGateConfig } from './capture/mic-gate.js'
+
+export type { MicGateConfig }
+
 export type Source = 'system' | 'microphone'
 
 export type Status =
@@ -60,6 +64,14 @@ export interface NoteTakerConfig {
   transcription: TranscriptionConfig
   sources?: Source[]
   mic?: MicConfig
+  /**
+   * Tune the system-audio-aware mic gate. Pass `false` to disable it
+   * entirely, an object to override specific fields, or omit to use
+   * sensible defaults. Only takes effect when both `system` and
+   * `microphone` are in `sources` (a single-source session has nothing
+   * to gate against).
+   */
+  micGate?: MicGateConfig | false
   autoReconnectMic?: boolean
   chunkIntervalMs?: number
 }

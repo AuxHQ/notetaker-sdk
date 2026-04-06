@@ -68,6 +68,7 @@ export function createNoteTaker(config: NoteTakerConfig): NoteTakerInstance {
   const autoReconnectMic = config.autoReconnectMic ?? true
   const chunkIntervalMs = config.chunkIntervalMs ?? 250
   const micConfig = config.mic ?? {}
+  const micGateConfig = config.micGate
 
   const provider = getProvider(config.transcription.provider)
   const emitter = new TypedEmitter<NoteTakerEventMap>()
@@ -144,10 +145,15 @@ export function createNoteTaker(config: NoteTakerConfig): NoteTakerInstance {
     if (
       source === 'microphone' &&
       sources.includes('system') &&
-      state.system.stream
+      state.system.stream &&
+      micGateConfig !== false
     ) {
       micGate?.stop()
-      micGate = createMicGate(state.system.stream, recorderInput)
+      micGate = createMicGate(
+        state.system.stream,
+        recorderInput,
+        micGateConfig || undefined,
+      )
       recorderInput = micGate.stream
     }
 
