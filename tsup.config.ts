@@ -12,7 +12,7 @@ export default defineConfig({
   splitting: false,
   treeshake: true,
   target: 'es2022',
-  external: ['electron'],
+  external: ['electron', 'koffi', '@deepgram/sdk'],
   // Make `const NoteTaker = require('notetaker-sdk/main')` return the
   // NoteTaker object directly rather than `{ default: NoteTaker }`.
   // We inject a footer for CJS only that unwraps the default export in

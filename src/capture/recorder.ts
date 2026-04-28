@@ -17,13 +17,22 @@ export function createChunkRecorder(
   stream: MediaStream,
   onChunk: (buffer: ArrayBuffer) => void,
   intervalMs: number,
+  onError?: (err: Error) => void
 ): ChunkRecorder {
   const rec = new MediaRecorder(stream, {
     mimeType: 'audio/webm;codecs=opus',
   })
 
   rec.ondataavailable = async ({ data }) => {
-    if (data.size > 0) onChunk(await data.arrayBuffer())
+    try {
+      if (data.size > 0) onChunk(await data.arrayBuffer())
+    } catch (err) {
+      onError?.(err instanceof Error ? err : new Error(String(err)))
+    }
+  }
+
+  rec.onerror = () => {
+    onError?.(new Error('MediaRecorder error'))
   }
 
   rec.start(intervalMs)

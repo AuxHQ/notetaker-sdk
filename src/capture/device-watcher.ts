@@ -14,7 +14,7 @@
  */
 export function onTrackEnded(
   stream: MediaStream,
-  onEnded: () => void,
+  onEnded: () => void
 ): () => void {
   let fired = false
   const handler = () => {
@@ -24,10 +24,10 @@ export function onTrackEnded(
   }
 
   const tracks = stream.getAudioTracks()
-  tracks.forEach(track => track.addEventListener('ended', handler))
+  tracks.forEach((track) => track.addEventListener('ended', handler))
 
   return () => {
-    tracks.forEach(track => track.removeEventListener('ended', handler))
+    tracks.forEach((track) => track.removeEventListener('ended', handler))
   }
 }
 

@@ -5,12 +5,12 @@
  * It just asks the browser / Electron for system audio and mic streams.
  */
 
-import type { MicConfig } from '../types.js'
+import type { MicConfig } from '../types'
 
 /**
  * Acquires the system audio stream via `getDisplayMedia({ audio: true })`.
  * Relies on the main process having called `setDisplayMediaRequestHandler`
- * with `{ audio: 'loopback' }` (see src/main.ts → `registerHandler`).
+ * with `{ audio: 'loopback' }` (see the Electron main process → `registerHandler`).
  */
 export async function acquireSystemStream(): Promise<MediaStream> {
   return navigator.mediaDevices.getDisplayMedia({
@@ -23,7 +23,7 @@ export async function acquireSystemStream(): Promise<MediaStream> {
  * Acquires the microphone stream via `getUserMedia`.
  */
 export async function acquireMicStream(
-  config: MicConfig = {},
+  config: MicConfig = {}
 ): Promise<MediaStream> {
   // AEC is the first line of defence against system-audio bleeding into
   // the mic and getting double-transcribed. Chromium's AEC3 uses the
@@ -46,5 +46,5 @@ export async function acquireMicStream(
  * Stops every track on a MediaStream.
  */
 export function stopStream(stream: MediaStream | null): void {
-  stream?.getTracks().forEach(track => track.stop())
+  stream?.getTracks().forEach((track) => track.stop())
 }

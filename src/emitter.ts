@@ -26,8 +26,8 @@ export class TypedEmitter<EventMap extends Record<string, unknown>> {
         handler(payload)
       } catch (err) {
         // Swallow listener errors so one bad handler can't break the stream.
-        // eslint-disable-next-line no-console
-        console.error('[notetaker-sdk] event handler threw:', err)
+
+        console.error('[notetaker] event handler threw:', err)
       }
     }
   }

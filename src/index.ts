@@ -12,8 +12,8 @@
  *   await notetaker.startRecording()
  */
 
-import { createNoteTaker } from './session.js'
-import type { NoteTakerConfig, NoteTakerInstance } from './types.js'
+import { createNoteTaker } from './session'
+import type { NoteTakerConfig, NoteTakerInstance } from './types'
 
 /**
  * Factory — call as `NoteTaker(config)`, NOT `new NoteTaker(config)`.
@@ -42,4 +42,8 @@ export type {
   PermissionState,
   PermissionsSnapshot,
   PermissionChangeEvent,
-} from './types.js'
+  MeetingDetectorConfig,
+  MeetingDetector,
+  MeetingDetectorEventMap,
+  MeetingDetectorEventName,
+} from './types'

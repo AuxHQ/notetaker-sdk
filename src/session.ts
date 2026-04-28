@@ -1,35 +1,56 @@
 /**
- * NoteTaker factory — the orchestrator that glues capture and providers.
+ * NoteTaker factory — the orchestrator that glues capture and the provider.
+ *
+ * Pipeline (with both sources enabled):
+ *
+ *   acquireSystemStream() ─┐
+ *                          ├─► AudioMixer (stereo: sys=L, mic=R) ──┐
+ *   acquireMicStream() ────┘                                       │
+ *                                                                  ▼
+ *                                                     MediaRecorder (webm/opus)
+ *                                                                  │
+ *                                                                  ▼
+ *                                                     ProviderConnection (Deepgram)
+ *
+ * One AudioContext, one MediaRecorder, one WebSocket. Per-channel
+ * transcripts come back from Deepgram tagged with `channel_index`,
+ * which we map back to the originating `Source` via the mixer's
+ * `channelMap` before emitting `transcript` events.
  *
  * Responsibilities:
- *   - Acquire system + mic streams
- *   - Open a dedicated provider connection per source
- *   - Pipe opus chunks from each recorder into its matching connection
- *   - Handle mic device-change events by reconnecting just the mic
- *   - Track session state and collect transcripts for the final result
- *   - Emit typed events
+ *   - Acquire system + mic streams, hand them to the mixer
+ *   - Run a single recorder + provider connection on top of the mix
+ *   - Hot-swap mic device on `devicechange` / track-end without restarting
+ *     the recorder or socket
+ *   - Drop the system source if the user stops sharing — keep recording
+ *     mic-only, channel 0 just goes silent
+ *   - Detect provider drops (close, error, silent timeout) and rebuild
+ *     recorder + connection together (the mixer + streams stay intact)
+ *   - Track session state, accumulate per-source transcripts, emit events
  */
 
-import type { Provider } from './providers/base.js'
-import { deepgramProvider } from './providers/deepgram.js'
+import type { Provider, ProviderConnection } from './providers/base'
+import { deepgramProvider } from './providers/deepgram'
 import {
   acquireMicStream,
   acquireSystemStream,
   stopStream,
-} from './capture/streams.js'
+} from './capture/streams'
+import { createChunkRecorder, type ChunkRecorder } from './capture/recorder'
 import {
-  createChunkRecorder,
-  type ChunkRecorder,
-} from './capture/recorder.js'
-import { createMicGate, type MicGate } from './capture/mic-gate.js'
-import { onDeviceChange, onTrackEnded } from './capture/device-watcher.js'
+  createAudioMixer,
+  type AudioMixer,
+  type MixerSource,
+} from './capture/mixer'
+import { onDeviceChange, onTrackEnded } from './capture/device-watcher'
 import {
   checkPermissions as checkPermissionsImpl,
   requestPermissions as requestPermissionsImpl,
   watchPermissions,
-} from './permissions.js'
-import { TypedEmitter } from './emitter.js'
+} from './permissions'
+import { TypedEmitter } from './emitter'
 import type {
+  DeepgramConfig,
   NoteTakerConfig,
   NoteTakerEventMap,
   NoteTakerInstance,
@@ -37,13 +58,22 @@ import type {
   Source,
   Status,
   TranscriptEvent,
-} from './types.js'
+} from './types'
 
-interface SourceState {
-  stream: MediaStream | null
-  recorder: ChunkRecorder | null
-  connection: import('./providers/base.js').ProviderConnection | null
-  unwatchTrackEnd: (() => void) | null
+interface ResolvedReconnectConfig {
+  maxAttempts: number
+  initialDelayMs: number
+  maxDelayMs: number
+  healthTimeoutMs: number
+  healthCheckIntervalMs: number
+}
+
+const RECONNECT_DEFAULTS: ResolvedReconnectConfig = {
+  maxAttempts: 8,
+  initialDelayMs: 1_000,
+  maxDelayMs: 15_000,
+  healthTimeoutMs: 15_000,
+  healthCheckIntervalMs: 5_000,
 }
 
 function getProvider(name: string): Provider {
@@ -51,17 +81,30 @@ function getProvider(name: string): Provider {
     case 'deepgram':
       return deepgramProvider
     default:
-      throw new Error(`[notetaker-sdk] unknown provider: ${name}`)
+      throw new Error(`[notetaker] unknown provider: ${name}`)
+  }
+}
+
+function resolveReconnectConfig(
+  transcription: NoteTakerConfig['transcription']
+): ResolvedReconnectConfig {
+  const cfg = (transcription as DeepgramConfig).reconnect
+  return {
+    maxAttempts: cfg?.maxAttempts ?? RECONNECT_DEFAULTS.maxAttempts,
+    initialDelayMs: cfg?.initialDelayMs ?? RECONNECT_DEFAULTS.initialDelayMs,
+    maxDelayMs: cfg?.maxDelayMs ?? RECONNECT_DEFAULTS.maxDelayMs,
+    healthTimeoutMs: cfg?.healthTimeoutMs ?? RECONNECT_DEFAULTS.healthTimeoutMs,
+    healthCheckIntervalMs: RECONNECT_DEFAULTS.healthCheckIntervalMs,
   }
 }
 
 export function createNoteTaker(config: NoteTakerConfig): NoteTakerInstance {
   // -- Validate config -----------------------------------------------------
   if (!config?.transcription?.apiKey) {
-    throw new Error('[notetaker-sdk] transcription.apiKey is required')
+    throw new Error('[notetaker] transcription.apiKey is required')
   }
   if (!config.transcription.provider) {
-    throw new Error('[notetaker-sdk] transcription.provider is required')
+    throw new Error('[notetaker] transcription.provider is required')
   }
 
   const sources: Source[] = config.sources ?? ['system', 'microphone']
@@ -69,13 +112,14 @@ export function createNoteTaker(config: NoteTakerConfig): NoteTakerInstance {
   const chunkIntervalMs = config.chunkIntervalMs ?? 250
   const micConfig = config.mic ?? {}
   const micGateConfig = config.micGate
+  const reconnectCfg = resolveReconnectConfig(config.transcription)
 
   const provider = getProvider(config.transcription.provider)
   const emitter = new TypedEmitter<NoteTakerEventMap>()
 
   // Start watching permission changes immediately so consumers get
   // 'permission-change' events as soon as they attach a listener.
-  watchPermissions((permission, state) => {
+  const unwatchPermissions = watchPermissions((permission, state) => {
     emitter.emit('permission-change', { permission, state })
   })
 
@@ -83,18 +127,24 @@ export function createNoteTaker(config: NoteTakerConfig): NoteTakerInstance {
   let status: Status = 'idle'
   let startedAt = 0
   let endedAt = 0
+
+  let systemStream: MediaStream | null = null
+  let micStream: MediaStream | null = null
+  let mixer: AudioMixer | null = null
+  let recorder: ChunkRecorder | null = null
+  let connection: ProviderConnection | null = null
+
+  let unwatchSystemTrackEnd: (() => void) | null = null
+  let unwatchMicTrackEnd: (() => void) | null = null
   let unwatchDeviceChange: (() => void) | null = null
-  let reconnectingMic = false
-  let micGate: MicGate | null = null
+
+  let reconnecting = false
+  let swappingMic = false
+  let healthCheckTimer: ReturnType<typeof setInterval> | null = null
 
   const transcripts: Record<Source, TranscriptEvent[]> = {
     system: [],
     microphone: [],
-  }
-
-  const state: Record<Source, SourceState> = {
-    system: { stream: null, recorder: null, connection: null, unwatchTrackEnd: null },
-    microphone: { stream: null, recorder: null, connection: null, unwatchTrackEnd: null },
   }
 
   // -- Helpers ------------------------------------------------------------
@@ -104,125 +154,301 @@ export function createNoteTaker(config: NoteTakerConfig): NoteTakerInstance {
     emitter.emit('status', next)
   }
 
-  function recordTranscript(source: Source, text: string, isFinal: boolean): void {
+  /**
+   * Map a provider channel index back to a session-level Source via
+   * the mixer's channelMap. Falls back to whichever single source is
+   * configured when the upstream is mono (channels === 1) and the
+   * provider doesn't tag channel.
+   */
+  function resolveSource(channel: number | undefined): Source | null {
+    if (channel != null && mixer) {
+      const s = mixer.channelMap[channel]
+      if (s) return s
+    }
+    // Mono / unlabelled — only meaningful when there's exactly one source
+    // configured for the session. Otherwise we can't safely guess.
+    if (sources.length === 1) return sources[0]!
+    return null
+  }
+
+  function recordTranscript(
+    text: string,
+    isFinal: boolean,
+    speaker?: number,
+    channel?: number
+  ): void {
+    const source = resolveSource(channel)
+    if (!source) {
+      // Multichannel session but provider gave us no channel tag — drop
+      // it rather than mis-attribute. Shouldn't happen against Deepgram
+      // when we've asked for `multichannel: true`.
+      return
+    }
     const event: TranscriptEvent = {
       source,
       text,
       isFinal,
       timestamp: Date.now(),
+      speaker,
+      channel,
     }
     transcripts[source].push(event)
     emitter.emit('transcript', event)
   }
 
-  async function acquireStreamFor(source: Source): Promise<MediaStream> {
-    return source === 'system'
-      ? acquireSystemStream()
-      : acquireMicStream(micConfig)
+  function handleProviderClose(): void {
+    // Distinguish intentional close (we set `connection = null` first
+    // during teardown) from a real drop. Only the latter triggers a
+    // reconnect. We deliberately don't emit `error` here — the upcoming
+    // `reconnecting` event is the user-facing signal.
+    if ((status === 'recording' || status === 'paused') && connection != null) {
+      void reconnect()
+    }
   }
 
-  async function startSource(source: Source): Promise<void> {
-    const stream = await acquireStreamFor(source)
-    state[source].stream = stream
-
-    const connection = await provider.connect(config.transcription, {
-      onTranscript: (text, isFinal) => recordTranscript(source, text, isFinal),
-      onError: err => emitter.emit('error', err),
-      onClose: () => {
-        // We only care about unexpected closes while still recording.
+  /**
+   * Open a fresh provider connection bound to the current mixer.
+   * Caller is responsible for swapping it into `connection`.
+   */
+  async function openProviderConnection(): Promise<ProviderConnection> {
+    const channels = mixer?.channels ?? 1
+    return provider.connect(config.transcription, {
+      channels,
+      onTranscript: ({ text, isFinal, speaker, channel }) =>
+        recordTranscript(text, isFinal, speaker, channel),
+      onError: (err) => {
+        // Provider error frames are noisy and almost always followed
+        // by a `close`, which `handleProviderClose` turns into a clean
+        // reconnect. Surfacing them to the UI banner just means the
+        // user sees a flash of provider-flavored text before the
+        // reconnect message takes over. Keep them in the dev console.
+        if (process.env.NODE_ENV !== 'production') {
+          console.warn('[notetaker] provider error', err)
+        }
       },
+      onClose: handleProviderClose,
     })
-    state[source].connection = connection
+  }
 
-    // Use a fresh MediaStream holding only the audio tracks — this matches
-    // what the reference implementation does and avoids MediaRecorder picking
-    // up any unexpected video tracks from getDisplayMedia.
-    let recorderInput = new MediaStream(stream.getAudioTracks())
-
-    // If we're starting the mic and system audio is already live, route
-    // the mic through a system-audio-aware gate so remote-party bleed
-    // from the speakers gets ducked before it reaches the recorder.
-    if (
-      source === 'microphone' &&
-      sources.includes('system') &&
-      state.system.stream &&
-      micGateConfig !== false
-    ) {
-      micGate?.stop()
-      micGate = createMicGate(
-        state.system.stream,
-        recorderInput,
-        micGateConfig || undefined,
-      )
-      recorderInput = micGate.stream
+  /**
+   * Build a recorder bound to the current mixer output and pipe its
+   * chunks into the current connection. The closure intentionally
+   * reads the live `connection` ref on every chunk so a mid-recording
+   * reconnect that swaps the connection picks up the new socket
+   * automatically.
+   *
+   * Note: a reconnect rebuilds BOTH this recorder and the connection
+   * (the recorder's first webm chunk carries the initialization
+   * segment — without a fresh recorder Deepgram would silently drop
+   * everything we send to the new socket).
+   */
+  function startRecorder(): ChunkRecorder {
+    if (!mixer) {
+      throw new Error('[notetaker] cannot start recorder before mixer')
     }
-
-    state[source].recorder = createChunkRecorder(
-      recorderInput,
-      buffer => connection.send(buffer),
+    return createChunkRecorder(
+      mixer.stream,
+      (buffer) => connection?.send(buffer),
       chunkIntervalMs,
+      (err) => emitter.emit('error', err)
     )
-
-    // Only the mic triggers auto-reconnect; system audio track endings are
-    // effectively unrecoverable (the user stopped sharing).
-    if (source === 'microphone' && autoReconnectMic) {
-      state[source].unwatchTrackEnd = onTrackEnded(stream, () => {
-        if (status === 'recording') void reconnectMic()
-      })
-    } else {
-      state[source].unwatchTrackEnd = onTrackEnded(stream, () => {
-        emitter.emit('source-ended', { source })
-      })
-    }
   }
 
-  function teardownSource(source: Source): void {
-    const s = state[source]
-    s.unwatchTrackEnd?.()
-    s.unwatchTrackEnd = null
-    s.recorder?.stop()
-    s.recorder = null
-    s.connection?.close()
-    s.connection = null
-    stopStream(s.stream)
-    s.stream = null
+  // -- Source watchers ----------------------------------------------------
 
-    // Tearing down the mic or system invalidates the gate either way
-    // (the gate holds references to both source streams).
-    if (source === 'microphone' || source === 'system') {
-      micGate?.stop()
-      micGate = null
-    }
+  function watchSystemTrackEnd(stream: MediaStream): void {
+    unwatchSystemTrackEnd?.()
+    unwatchSystemTrackEnd = onTrackEnded(stream, () => {
+      // User stopped sharing the screen / system audio device went away.
+      // We can't recover that without another user gesture, so drop the
+      // source from the mix and continue with whatever's left.
+      if (status !== 'recording' && status !== 'paused') return
+      mixer?.removeSource('system')
+      systemStream = null
+      emitter.emit('source-ended', { source: 'system' })
+
+      // If that was the last source, the session is effectively over.
+      if (!micStream) {
+        emitter.emit('session-ended', undefined)
+        void stopRecording()
+      }
+    })
   }
 
-  async function reconnectMic(): Promise<void> {
-    if (reconnectingMic || status !== 'recording') return
+  function watchMicTrackEnd(stream: MediaStream): void {
+    unwatchMicTrackEnd?.()
+    unwatchMicTrackEnd = onTrackEnded(stream, () => {
+      if (status !== 'recording' && status !== 'paused') return
+      // Track ended — most commonly a hot-unplug or device hop. Try
+      // to swap in a fresh mic stream; if that fails we'll have already
+      // emitted source-ended via the swap path below.
+      void swapMicrophone()
+    })
+  }
+
+  // -- Microphone hot-swap (device change / track end) --------------------
+  /**
+   * Reacquire the microphone stream and slot it into the mixer's mic
+   * channel without touching the recorder or the WebSocket. Used in
+   * three situations:
+   *   1. `devicechange` event fired (user picked AirPods from menu bar)
+   *   2. The current mic track `ended` (BT drop, device unplugged)
+   *   3. Caller explicitly asked us to refresh the mic
+   *
+   * The output `mixer.stream` reference doesn't change, so the
+   * MediaRecorder keeps emitting webm chunks across the swap.
+   */
+  async function swapMicrophone(): Promise<void> {
+    if (swappingMic) return
     if (!sources.includes('microphone')) return
-    reconnectingMic = true
+    if (!mixer) return
+    swappingMic = true
+    try {
+      const next = await acquireMicStream(micConfig)
+      // The new stream replaces the old in the AudioContext graph; the
+      // old tracks are stopped by the mixer.
+      mixer.swapSource('microphone', next)
+      micStream = next
+      watchMicTrackEnd(next)
+      emitter.emit('source-changed', { source: 'microphone' })
+    } catch (err) {
+      // Couldn't get a new mic — drop the source from the mix so the
+      // session keeps going on system-only (or shuts down cleanly if
+      // mic was the only source).
+      mixer.removeSource('microphone')
+      micStream = null
+      unwatchMicTrackEnd?.()
+      unwatchMicTrackEnd = null
+      emitter.emit('error', err instanceof Error ? err : new Error(String(err)))
+      emitter.emit('source-ended', { source: 'microphone' })
+      if (!systemStream) {
+        emitter.emit('session-ended', undefined)
+        void stopRecording()
+      }
+    } finally {
+      swappingMic = false
+    }
+  }
+
+  // -- Reconnect (single connection + recorder, mixer survives) -----------
+  /**
+   * Atomically rebuild the provider connection AND the MediaRecorder.
+   * The mixer + underlying MediaStreams are preserved across the rebuild.
+   *
+   * The MediaRecorder restart is mandatory: webm's initialization
+   * segment ships in the very first chunk a recorder emits. Reconnecting
+   * just the socket would feed Deepgram headerless opus, which it
+   * silently drops — the session "recovers" but produces no transcripts.
+   */
+  async function reconnect(): Promise<void> {
+    if (reconnecting) return
+    if (status !== 'recording' && status !== 'paused') return
+    if (!mixer) return
+    reconnecting = true
+
+    // Tear down recorder + connection but keep the mixer/streams alive.
+    recorder?.stop()
+    recorder = null
+    connection?.close()
+    connection = null
+
+    const { maxAttempts, initialDelayMs, maxDelayMs } = reconnectCfg
+    let delay = initialDelayMs
 
     try {
-      // Tear down the mic side only — keep system audio untouched.
-      teardownSource('microphone')
-      await startSource('microphone')
-      emitter.emit('source-reconnected', { source: 'microphone' })
-    } catch (err) {
-      emitter.emit(
-        'error',
-        err instanceof Error ? err : new Error(String(err)),
-      )
-      emitter.emit('source-ended', { source: 'microphone' })
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (status !== 'recording' && status !== 'paused') return
+
+        emitter.emit('reconnecting', {
+          attempt: attempt + 1,
+          maxAttempts,
+        })
+
+        try {
+          connection = await openProviderConnection()
+
+          // Session may have stopped while the socket handshake was
+          // in flight; clean up the connection we just opened.
+          if (status !== 'recording' && status !== 'paused') {
+            connection.close()
+            connection = null
+            return
+          }
+
+          recorder = startRecorder()
+          if (status === 'paused') recorder.pause()
+
+          emitter.emit('reconnected', undefined)
+          return
+        } catch {
+          // Per-attempt errors stay quiet on purpose — consumers see
+          // the `reconnecting` events while we retry and a single
+          // `session-ended` if we ultimately give up.
+          if (attempt < maxAttempts - 1) {
+            await new Promise<void>((r) => setTimeout(r, delay))
+            delay = Math.min(delay * 2, maxDelayMs)
+          }
+        }
+      }
+
+      // Out of attempts. Release every capture resource we still hold
+      // (mic indicator off, screen-share audio released, AudioContext
+      // closed, watchers detached) before signalling the failure. We
+      // intentionally don't touch `transcripts` — anything captured
+      // before the drop is still available via stopRecording().
+      teardownAll()
+      endedAt = Date.now()
+      setStatus('error')
+      emitter.emit('session-ended', undefined)
     } finally {
-      reconnectingMic = false
+      reconnecting = false
+    }
+  }
+
+  // -- Health monitor -----------------------------------------------------
+  function startHealthMonitor(): void {
+    if (healthCheckTimer !== null) return
+    if (reconnectCfg.healthTimeoutMs <= 0) return
+
+    const intervalMs = Math.max(
+      1_000,
+      Math.min(reconnectCfg.healthCheckIntervalMs, reconnectCfg.healthTimeoutMs)
+    )
+
+    healthCheckTimer = setInterval(() => {
+      if (status !== 'recording' && status !== 'paused') return
+      if (reconnecting) return
+      const conn = connection
+      if (!conn || !conn.isOpen) return
+      // Skip until the very first server message arrives — gives newly
+      // opened sockets a grace period beyond just "open".
+      if (conn.lastMessageAt === 0) return
+
+      const stale = Date.now() - conn.lastMessageAt
+      if (stale > reconnectCfg.healthTimeoutMs) {
+        if (process.env.NODE_ENV !== 'production') {
+          console.warn(
+            `[notetaker] provider went silent for ${stale}ms — reconnecting`
+          )
+        }
+        void reconnect()
+      }
+    }, intervalMs)
+  }
+
+  function stopHealthMonitor(): void {
+    if (healthCheckTimer !== null) {
+      clearInterval(healthCheckTimer)
+      healthCheckTimer = null
     }
   }
 
   // -- Public methods -----------------------------------------------------
   async function startRecording(): Promise<void> {
     if (status === 'recording' || status === 'connecting') {
-      throw new Error('[notetaker-sdk] already recording')
+      throw new Error('[notetaker] already recording')
     }
 
-    // Reset session-scoped state.
     transcripts.system = []
     transcripts.microphone = []
     startedAt = 0
@@ -231,25 +457,46 @@ export function createNoteTaker(config: NoteTakerConfig): NoteTakerInstance {
     setStatus('connecting')
 
     try {
-      // Start system first so the mic gate (which needs a live system
-      // stream as its reference) can attach when the mic comes up.
-      // Non-mic/system sources still start in parallel for speed.
-      const ordered: Source[] = []
-      if (sources.includes('system')) ordered.push('system')
-      if (sources.includes('microphone')) ordered.push('microphone')
-      for (const source of ordered) await startSource(source)
+      // Acquire every configured source up-front. Failures here are
+      // fatal — we want explicit errors when permissions/devices are
+      // unavailable rather than a half-functioning session.
+      const acquired: Partial<Record<MixerSource, MediaStream>> = {}
+      if (sources.includes('system')) {
+        systemStream = await acquireSystemStream()
+        acquired.system = systemStream
+      }
+      if (sources.includes('microphone')) {
+        micStream = await acquireMicStream(micConfig)
+        acquired.microphone = micStream
+      }
+
+      mixer = createAudioMixer({
+        sources: sources as MixerSource[],
+        streams: acquired,
+        micGate: micGateConfig,
+      })
+
+      connection = await openProviderConnection()
+      recorder = startRecorder()
+
+      if (systemStream) watchSystemTrackEnd(systemStream)
+      if (micStream) watchMicTrackEnd(micStream)
 
       if (autoReconnectMic && sources.includes('microphone')) {
         unwatchDeviceChange = onDeviceChange(() => {
-          if (status === 'recording') void reconnectMic()
+          // Devicechange fires for input AND output devices and can be
+          // chatty — `swapMicrophone` is internally idempotent.
+          if (status === 'recording' || status === 'paused') {
+            void swapMicrophone()
+          }
         })
       }
 
       startedAt = Date.now()
       setStatus('recording')
+      startHealthMonitor()
     } catch (err) {
-      // Tear down anything we managed to start before the failure.
-      for (const source of sources) teardownSource(source)
+      teardownAll()
       setStatus('error')
       const error = err instanceof Error ? err : new Error(String(err))
       emitter.emit('error', error)
@@ -257,9 +504,33 @@ export function createNoteTaker(config: NoteTakerConfig): NoteTakerInstance {
     }
   }
 
+  function teardownAll(): void {
+    stopHealthMonitor()
+
+    unwatchDeviceChange?.()
+    unwatchDeviceChange = null
+    unwatchMicTrackEnd?.()
+    unwatchMicTrackEnd = null
+    unwatchSystemTrackEnd?.()
+    unwatchSystemTrackEnd = null
+
+    recorder?.stop()
+    recorder = null
+    connection?.close()
+    connection = null
+    mixer?.stop()
+    mixer = null
+
+    // The mixer stops its own attached streams, but if mixer creation
+    // never happened we need to clean up directly.
+    stopStream(systemStream)
+    stopStream(micStream)
+    systemStream = null
+    micStream = null
+  }
+
   async function stopRecording(): Promise<SessionResult> {
     if (status === 'idle' || status === 'stopped') {
-      // Return an empty result rather than throwing — idempotent stop is nicer.
       return {
         durationMs: 0,
         startedAt: startedAt || Date.now(),
@@ -271,10 +542,8 @@ export function createNoteTaker(config: NoteTakerConfig): NoteTakerInstance {
       }
     }
 
-    unwatchDeviceChange?.()
-    unwatchDeviceChange = null
-
-    for (const source of sources) teardownSource(source)
+    teardownAll()
+    unwatchPermissions()
 
     endedAt = Date.now()
     setStatus('stopped')
@@ -292,13 +561,13 @@ export function createNoteTaker(config: NoteTakerConfig): NoteTakerInstance {
 
   function pause(): void {
     if (status !== 'recording') return
-    for (const source of sources) state[source].recorder?.pause()
+    recorder?.pause()
     setStatus('paused')
   }
 
   function resume(): void {
     if (status !== 'paused') return
-    for (const source of sources) state[source].recorder?.resume()
+    recorder?.resume()
     setStatus('recording')
   }
 
@@ -309,7 +578,7 @@ export function createNoteTaker(config: NoteTakerConfig): NoteTakerInstance {
     resume,
     getStatus: () => status,
     checkPermissions: () => checkPermissionsImpl(),
-    requestPermissions: perms => requestPermissionsImpl(perms),
+    requestPermissions: (perms) => requestPermissionsImpl(perms),
     on: (event, handler) => emitter.on(event, handler),
     off: (event, handler) => emitter.off(event, handler),
   }

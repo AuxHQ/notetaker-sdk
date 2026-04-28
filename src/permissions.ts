@@ -1,7 +1,7 @@
 /**
  * Permission helpers (renderer side).
  *
- * Two permissions are relevant for notetaker-sdk:
+ * Two permissions are relevant:
  *
  *   1. `microphone`   — standard WebRTC mic permission. Fully observable
  *                       via `navigator.permissions.query` in Chromium.
@@ -18,7 +18,7 @@
  * which wraps Electron's `systemPreferences.getMediaAccessStatus('screen')`.
  */
 
-import type { Permission, PermissionState, PermissionsSnapshot } from './types.js'
+import type { Permission, PermissionState, PermissionsSnapshot } from './types'
 
 type QueryState = 'granted' | 'denied' | 'prompt'
 
@@ -76,12 +76,12 @@ export async function checkPermissions(): Promise<PermissionsSnapshot> {
  * should inspect the returned status to decide what to do.
  */
 export async function requestPermissions(
-  permissions: Permission[] = ['microphone', 'systemAudio'],
+  permissions: Permission[] = ['microphone', 'systemAudio']
 ): Promise<PermissionsSnapshot> {
   if (permissions.includes('microphone')) {
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-      stream.getTracks().forEach(t => t.stop())
+      stream.getTracks().forEach((t) => t.stop())
     } catch {
       // Will surface as 'denied' on the subsequent checkPermissions call.
     }
@@ -93,7 +93,7 @@ export async function requestPermissions(
         audio: true,
         video: false,
       })
-      stream.getTracks().forEach(t => t.stop())
+      stream.getTracks().forEach((t) => t.stop())
       cache.systemAudio = 'granted'
     } catch {
       cache.systemAudio = 'denied'
@@ -111,7 +111,7 @@ export async function requestPermissions(
  * Returns an unsubscribe function.
  */
 export function watchPermissions(
-  onChange: (permission: Permission, state: PermissionState) => void,
+  onChange: (permission: Permission, state: PermissionState) => void
 ): () => void {
   let disposed = false
   let micStatus: QueryState | null = null
@@ -140,13 +140,4 @@ export function watchPermissions(
   return () => {
     disposed = true
   }
-}
-
-/**
- * Used internally by the session layer to inform the permissions cache
- * about a successful/failed stream acquisition, so subsequent
- * checkPermissions calls reflect reality.
- */
-export function recordSystemAudioResult(granted: boolean): void {
-  cache.systemAudio = granted ? 'granted' : 'denied'
 }

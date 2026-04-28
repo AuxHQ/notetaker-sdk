@@ -132,10 +132,30 @@ async function requestMediaAccess(
   }
 }
 
+import { createMeetingDetector } from './meeting-detector.js'
+import type { MeetingDetectorConfig, MeetingDetector } from './types.js'
+
+/**
+ * Starts passive microphone activity monitoring on macOS. Detects when
+ * any app begins or stops using the microphone and emits
+ * `meeting-detected` / `meeting-ended` events after debouncing.
+ *
+ * On non-macOS platforms the returned detector is a no-op whose events
+ * never fire.
+ *
+ * @returns A `MeetingDetector` instance with `on`, `off`, and `stop`.
+ */
+function startMeetingDetection(
+  config?: MeetingDetectorConfig,
+): MeetingDetector {
+  return createMeetingDetector(config)
+}
+
 const NoteTaker = {
   registerHandler,
   getMediaAccessStatus,
   requestMediaAccess,
+  startMeetingDetection,
 }
 
 export default NoteTaker

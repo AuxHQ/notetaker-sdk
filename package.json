@@ -56,5 +56,9 @@
   },
   "engines": {
     "node": ">=18"
+  },
+  "dependencies": {
+    "@deepgram/sdk": "^5.0.0",
+    "koffi": "^2.16.1"
   }
 }
