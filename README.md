@@ -1,8 +1,8 @@
 # notetaker-sdk
 
-A lightweight Electron SDK for capturing system audio and microphone audio, and streaming both to a transcription provider (Deepgram today, AssemblyAI next) in real time.
+A lightweight Electron SDK for capturing system audio and microphone audio, streaming both to a transcription provider (Deepgram today, AssemblyAI next) in real time, and detecting active meetings on the system.
 
-Built on Electron's native `desktopCapturer` + `getDisplayMedia` loopback pipeline — no native binaries, no virtual audio devices, no background daemons. Works on macOS and Windows out of the box.
+Built on Electron's native `desktopCapturer` + `getDisplayMedia` loopback pipeline and macOS CoreAudio FFI — no native binaries, no virtual audio devices, no background daemons. Works on macOS and Windows out of the box.
 
 ## Why this exists
 
@@ -48,12 +48,15 @@ await notetaker.startRecording()
 await notetaker.stopRecording()
 ```
 
-That's it. By default the SDK captures both system audio and microphone, auto-reconnects the mic on device changes, and streams to Deepgram's `nova-3` model. Read on for the full config, events, methods, and platform-specific gotchas.
+That's it. By default the SDK captures both system audio and microphone, mixes them into a single multichannel stream, auto-reconnects the mic on device changes, gates the mic when system audio would cause echo, and streams to Deepgram's `nova-3` model. Read on for the full config, events, methods, and platform-specific gotchas.
 
 ## What you get
 
-- Real-time transcripts from system audio and microphone, as separate streams
+- Real-time transcripts from system audio and microphone, as separate labelled streams via a single multichannel provider connection
+- **Mic gate** — automatic system-audio-aware gating that prevents the remote party's voice (playing through speakers and bleeding into the mic) from being transcribed twice. Tunable threshold, release time, and ramp time; or disable entirely
+- **Meeting detector** — passive macOS CoreAudio monitor that detects when any app starts using the microphone and identifies which app it is (Zoom, Teams, Chrome, etc.). Runs in the main process with no child processes or Swift binaries
 - Automatic mic reconnection when the user switches devices mid-recording (Bluetooth headset, AirPods, etc.)
+- Resilient provider connection with configurable exponential-backoff reconnects, keepalive heartbeats, and silent-disconnect detection
 - Bring-your-own-key for Deepgram (AssemblyAI coming)
 - Optional custom provider URL, so you can point the SDK at your own backend proxy
 - TypeScript types, ESM + CJS builds, zero native dependencies
@@ -65,6 +68,7 @@ That's it. By default the SDK captures both system audio and microphone, auto-re
 - Electron 39 or later
 - Node 18 or later
 - A Deepgram API key (get one at deepgram.com)
+- [koffi](https://koffi.dev/) as a peer dependency (only required for the meeting detector on macOS — the recording pipeline itself has no native dependencies)
 - On macOS:
   - The app must be signed with the `com.apple.security.device.audio-input` entitlement for mic access. The example repo has a working `entitlements.mac.plist` you can copy.
   - The app's `Info.plist` **must** include an `NSAudioCaptureUsageDescription` key. Starting in Electron 39, Chromium uses Apple's CoreAudio Tap API for desktop audio capture on macOS, and without this Info.plist key audio capture will silently fail with an empty track. The `plist` string you provide is shown to the user in the OS permission prompt.
@@ -138,8 +142,12 @@ notetaker.on('error', (err) => {
   console.error('notetaker error:', err)
 })
 
-notetaker.on('source-reconnected', ({ source }) => {
-  console.log(`${source} reconnected`)
+notetaker.on('source-changed', ({ source }) => {
+  console.log(`${source} device swapped`)
+})
+
+notetaker.on('reconnecting', ({ attempt, maxAttempts }) => {
+  console.log(`Reconnecting (${attempt}/${maxAttempts})…`)
 })
 
 // Start
@@ -219,20 +227,36 @@ NoteTaker({
   transcription: {
     provider: 'deepgram',        // required
     apiKey: string,              // required
-    providerUrl?: string,        // optional — override the default provider WebSocket URL
+    providerUrl?: string,        // optional — override the default provider WebSocket URL.
+                                 // Accepts a base wss origin (e.g. 'wss://your-proxy.example.com')
+                                 // or the full endpoint ('wss://your-proxy.example.com/v1/listen').
     options?: Record<string, any>, // passthrough — forwarded verbatim to Deepgram
                                    // as query params on the Live WebSocket URL.
                                    // Use exactly the field names Deepgram documents
                                    // (e.g. `smart_format`, `interim_results`, `endpointing`,
                                    // `model`, `language`, `punctuate`, `diarize`, etc.).
                                    // The SDK does not transform or validate these.
+    reconnect?: {
+      maxAttempts?: number,      // default 8 — exponential backoff between attempts
+      initialDelayMs?: number,   // default 1000
+      maxDelayMs?: number,       // default 15000
+      healthTimeoutMs?: number,  // default 15000 — silence = dead socket → reconnect. 0 to disable.
+      keepaliveIntervalMs?: number, // default 8000 — must be < Deepgram's 10s idle timeout
+    },
   },
   sources?: ('system' | 'microphone')[], // default ['system', 'microphone']
   mic?: {
     echoCancellation?: boolean,  // default true
     noiseSuppression?: boolean,  // default true
+    autoGainControl?: boolean,   // default true
     deviceId?: string,           // default: system default
   },
+  micGate?: {                    // only active when both sources are in use
+    threshold?: number,          // default 0.01 — system-audio RMS above which the mic is gated
+    releaseMs?: number,          // default 250  — how long system audio must be quiet before reopening
+    rampMs?: number,             // default 15   — gain ramp time to avoid audible clicks
+    sampleIntervalMs?: number,   // default 20   — RMS sampling rate (~50 Hz)
+  } | false,                     // pass false to disable the mic gate entirely
   autoReconnectMic?: boolean,    // default true
   chunkIntervalMs?: number,      // default 250
 })
@@ -242,10 +266,13 @@ NoteTaker({
 
 | Event | Payload | Fires when |
 |---|---|---|
-| `transcript` | `{ source, text, isFinal, timestamp }` | Provider returns a transcript chunk |
-| `status` | `'idle' \| 'connecting' \| 'recording' \| 'stopped' \| 'error'` | Session state changes |
-| `source-reconnected` | `{ source: 'microphone' }` | Mic was auto-reconnected after a device change |
-| `source-ended` | `{ source }` | A source stream ended and couldn't be recovered |
+| `transcript` | `{ source, text, isFinal, timestamp, speaker?, channel? }` | Provider returns a transcript chunk. `speaker` is present when `diarize: true`. `channel` mirrors `source` as a raw index. |
+| `status` | `'idle' \| 'connecting' \| 'recording' \| 'paused' \| 'stopped' \| 'error'` | Session state changes |
+| `reconnecting` | `{ attempt, maxAttempts }` | Provider reconnect attempt started (1-indexed). Useful for UI like "Reconnecting (2/8)…" |
+| `reconnected` | — | Provider connection restored after a reconnect |
+| `source-changed` | `{ source }` | A capture source's device hot-swapped mid-session (e.g. AirPods removed → built-in mic). The replacement is wired in transparently. |
+| `source-ended` | `{ source }` | A source stream ended and couldn't be recovered. Recording continues with remaining sources. |
+| `session-ended` | — | Provider gave up after exhausting all reconnect attempts |
 | `permission-change` | `{ permission, state }` | Microphone permission state changed (tracked via the Permissions API) |
 | `error` | `Error` | Anything went wrong |
 
@@ -253,7 +280,7 @@ NoteTaker({
 
 - `startRecording(): Promise<void>` — acquires streams, opens transcription sockets, starts streaming
 - `stopRecording(): Promise<SessionResult>` — flushes, closes sockets, stops tracks, returns the full session
-- `pause(): void` — pauses both `MediaRecorder`s without dropping the transcription sockets, so resume picks up on the same session
+- `pause(): void` — pauses the `MediaRecorder` without dropping the transcription socket, so resume picks up on the same session
 - `resume(): void` — resumes a paused session
 - `getStatus(): Status` — current state
 - `checkPermissions(): Promise<PermissionsSnapshot>` — non-destructive snapshot of mic + system audio permission state. Never triggers an OS prompt.
@@ -295,15 +322,51 @@ await NoteTaker.requestMediaAccess('microphone') // → boolean
 
 On Windows and Linux these return `'granted'` / `true` — no prompt is required.
 
+## Meeting detector (main process)
+
+The SDK includes a passive meeting detector that monitors macOS CoreAudio to detect when any app starts or stops using the microphone. It runs in the main process, uses [koffi](https://koffi.dev/) for zero-overhead FFI into CoreAudio's C API, and requires no child processes, Swift binaries, or developer tools.
+
+On macOS 14+ (Sonoma) it also identifies **which app** is using the mic (Zoom, Teams, Chrome, etc.) via the per-process audio object list.
+
+```js
+const NoteTaker = require('notetaker-sdk/main')
+
+const detector = NoteTaker.startMeetingDetection({
+  debounceMs: 3000,    // mic must stay active this long before firing (default: 3000)
+  cooldownMs: 10000,   // mic must stay silent this long before ending (default: 10000)
+  pollIntervalMs: 2000, // CoreAudio polling interval (default: 2000)
+})
+
+detector.on('meeting-detected', ({ appName, pid }) => {
+  console.log(`Meeting started in ${appName ?? 'unknown app'} (pid: ${pid})`)
+})
+
+detector.on('meeting-ended', () => {
+  console.log('Meeting ended')
+})
+
+detector.on('error', (err) => {
+  console.error('Detector error:', err)
+})
+
+// Stop monitoring when you're done.
+detector.stop()
+```
+
+The detector uses a four-state machine (`Idle → Debouncing → Active → CoolingDown → Idle`) to filter out short mic blips (permission checks, notification sounds) and bridge brief muted segments so a single meeting isn't split into many start/stop pairs.
+
+On non-macOS platforms, `startMeetingDetection` returns a no-op instance whose events never fire.
+
 ## How it works (under the hood)
 
 1. The main process registers `setDisplayMediaRequestHandler` with `{ audio: 'loopback' }`, which tells Electron: when a renderer calls `getDisplayMedia`, return the system audio loopback.
 2. The renderer calls `getDisplayMedia({ audio: true, video: false })` to get system audio, and `getUserMedia({ audio: true })` to get the mic.
-3. Each stream is wrapped in a `MediaRecorder` producing `audio/webm; codecs=opus` chunks every 250ms.
-4. Each source gets its own WebSocket (either directly to the provider or to your `providerUrl`) with `encoding=opus`, so the webm/opus bytes flow straight through with no PCM conversion, no resampling, no AudioContext.
-5. A `devicechange` listener watches for mic device swaps; when one happens, the mic stream and its socket are torn down and rebuilt without touching the system audio side.
+3. Both streams are routed into a single `AudioContext` mixer that maps system audio to channel 0 (L) and microphone to channel 1 (R) of a stereo `MediaStream`.
+4. The mixer's output feeds a single `MediaRecorder` producing `audio/webm; codecs=opus` chunks every 250ms, streamed over a single WebSocket to Deepgram with `multichannel: true`. Deepgram tags every result with a `channel_index`, so you always know whether a sentence came from the call or from the user's mouth.
+5. When both sources are active, a system-audio-aware **mic gate** monitors the system channel's RMS level. When system audio is loud enough to bleed into the mic (speakers, not headphones), the gate ramps the mic channel's gain to zero, preventing duplicate transcriptions. The gate reopens after system audio stays quiet for a configurable release period.
+6. A `devicechange` listener watches for mic device swaps. When one happens, the new mic stream is wired into the mixer graph behind the existing `MediaStream` destination — the `MediaRecorder` and WebSocket keep producing chunks with no interruption.
 
-Two separate sockets (one per source) instead of mixing means you get per-channel transcripts for free — you always know whether a given sentence came from the call or from the user's mouth.
+A single socket with multichannel output instead of two separate sockets means half the connection-management surface area (one keepalive, one health monitor, one reconnect loop) while still giving you per-source transcripts.
 
 ## Platform notes
 
@@ -340,11 +403,12 @@ Mic permission is requested on first recording; handle the denial case in your U
 
 **"Transcripts cut off at the start"** — the SDK awaits the provider socket handshake before starting the recorder, so the webm header is never dropped. If you still see this, check your network latency to the provider (or your proxy).
 
-**"Transcripts are duplicated between system and mic"** — this means system audio is being captured by the mic (speakers instead of headphones). Either use headphones or rely on provider-side echo cancellation via options.
+**"Transcripts are duplicated between system and mic"** — this means system audio is bleeding into the mic (speakers instead of headphones). The SDK's mic gate handles this automatically when both sources are active — it monitors system audio RMS and mutes the mic channel when the remote party is talking. If you're still seeing duplicates, try lowering `micGate.threshold` (default `0.01`). You can also use headphones to eliminate the bleed entirely, or set `micGate: false` to disable the gate and rely on provider-side echo cancellation.
 
 ## Roadmap
 
-- v1.0 — Deepgram, system + mic capture, auto mic reconnect, pause/resume, custom `providerUrl`
+- ~~v1.0 — Deepgram, system + mic capture, auto mic reconnect, pause/resume, custom `providerUrl`~~
+- v1.0.x — Mic gate, mixer-based multichannel pipeline, resilient reconnects, meeting detector
 - v1.1 — AssemblyAI provider
 - v1.2 — Optional hosted backend with webhooks, session replay, speaker diarization across sources
 - v1.3 — Saved audio files (opt-in), offline buffering with resumable uploads
