@@ -46,4 +46,5 @@ export type {
   MeetingDetector,
   MeetingDetectorEventMap,
   MeetingDetectorEventName,
+  MeetingInfo,
 } from './types'

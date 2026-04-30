@@ -220,8 +220,15 @@ export interface MeetingDetectorConfig {
   pollIntervalMs?: number
 }
 
+export interface MeetingInfo {
+  /** Friendly app name (e.g. "Zoom", "Chrome"), or null if unidentifiable. */
+  appName: string | null
+  /** PID of the process using the mic, or null if unavailable. */
+  pid: number | null
+}
+
 export type MeetingDetectorEventMap = {
-  'meeting-detected': undefined
+  'meeting-detected': MeetingInfo
   'meeting-ended': undefined
   error: Error
 }

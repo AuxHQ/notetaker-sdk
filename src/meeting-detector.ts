@@ -14,11 +14,13 @@
  * instance whose events never fire.
  */
 
+import { execFileSync } from 'child_process'
 import { TypedEmitter } from './emitter.js'
 import type {
   MeetingDetector,
   MeetingDetectorConfig,
   MeetingDetectorEventMap,
+  MeetingInfo,
 } from './types.js'
 
 // ---------------------------------------------------------------------------
@@ -32,6 +34,11 @@ const kAudioDevicePropertyDeviceIsRunningSomewhere = 0x676f6e65 // 'gone'
 const kAudioObjectPropertyScopeGlobal = 0x676c6f62 // 'glob'
 const kAudioObjectPropertyScopeInput = 0x696e7074 // 'inpt'
 const kAudioObjectPropertyElementMain = 0
+
+// CoreAudio process-level constants (macOS 14+ / Sonoma)
+const kAudioHardwarePropertyProcessObjectList = 0x70727323 // 'prs#'
+const kAudioProcessPropertyPID = 0x70706964 // 'ppid'
+const kAudioProcessPropertyIsRunningInput = 0x70697269 // 'piri'
 
 // ---------------------------------------------------------------------------
 // CoreAudio FFI bindings (lazy singleton — safe across multiple detectors)
@@ -162,6 +169,136 @@ function anyInputDeviceRunning(api: CoreAudioAPI): boolean {
 }
 
 // ---------------------------------------------------------------------------
+// Identify which app is using the mic (macOS 14+ / Sonoma)
+// ---------------------------------------------------------------------------
+
+const FRIENDLY_NAMES: Record<string, string> = {
+  'zoom.us': 'Zoom',
+  'Microsoft Teams': 'Teams',
+  'Microsoft Teams (work or school)': 'Teams',
+  'Microsoft Teams classic': 'Teams',
+  Slack: 'Slack',
+  FaceTime: 'FaceTime',
+  Discord: 'Discord',
+  'Cisco Webex Meetings': 'Webex',
+  webexmeetings: 'Webex',
+  Skype: 'Skype',
+  'Google Chrome': 'Chrome',
+  'Google Chrome Canary': 'Chrome Canary',
+  Arc: 'Arc',
+  Safari: 'Safari',
+  Firefox: 'Firefox',
+  'Brave Browser': 'Brave',
+  'Microsoft Edge': 'Edge',
+  Opera: 'Opera',
+  Vivaldi: 'Vivaldi',
+  Signal: 'Signal',
+  Loom: 'Loom',
+  Around: 'Around',
+  Tuple: 'Tuple',
+  Krisp: 'Krisp',
+  Riverside: 'Riverside',
+  Descript: 'Descript',
+}
+
+function resolveProcessName(pid: number): string | null {
+  try {
+    const fullPath = execFileSync('ps', ['-p', String(pid), '-o', 'comm='], {
+      encoding: 'utf8',
+      timeout: 2000,
+    }).trim()
+
+    const appMatch = fullPath.match(/\/([^/]+)\.app\//)
+    if (appMatch) return appMatch[1]
+
+    const lastSlash = fullPath.lastIndexOf('/')
+    return lastSlash >= 0 ? fullPath.slice(lastSlash + 1) : fullPath
+  } catch {
+    return null
+  }
+}
+
+function friendlyName(rawName: string | null): string | null {
+  if (!rawName) return null
+  if (FRIENDLY_NAMES[rawName]) return FRIENDLY_NAMES[rawName]
+  const lower = rawName.toLowerCase()
+  for (const [key, value] of Object.entries(FRIENDLY_NAMES)) {
+    if (lower === key.toLowerCase()) return value
+  }
+  return rawName
+}
+
+function getAppUsingMic(api: CoreAudioAPI): MeetingInfo {
+  const result: MeetingInfo = { appName: null, pid: null }
+
+  try {
+    const PROCESS_LIST_ADDR = {
+      mSelector: kAudioHardwarePropertyProcessObjectList,
+      mScope: kAudioObjectPropertyScopeGlobal,
+      mElement: kAudioObjectPropertyElementMain,
+    }
+
+    const sizeOut = Buffer.alloc(4)
+    sizeOut.writeUInt32LE(0)
+    if (api.getPropertyDataSize(kAudioObjectSystemObject, PROCESS_LIST_ADDR, 0, null, sizeOut) !== 0) {
+      return result
+    }
+
+    const totalBytes = sizeOut.readUInt32LE()
+    if (totalBytes === 0) return result
+
+    const processCount = totalBytes / 4
+    const ioSize = Buffer.alloc(4)
+    ioSize.writeUInt32LE(totalBytes)
+    const processBuf = Buffer.alloc(totalBytes)
+
+    if (api.getPropertyData(kAudioObjectSystemObject, PROCESS_LIST_ADDR, 0, null, ioSize, processBuf) !== 0) {
+      return result
+    }
+
+    const IS_RUNNING_INPUT_ADDR = {
+      mSelector: kAudioProcessPropertyIsRunningInput,
+      mScope: kAudioObjectPropertyScopeGlobal,
+      mElement: kAudioObjectPropertyElementMain,
+    }
+
+    const PID_ADDR = {
+      mSelector: kAudioProcessPropertyPID,
+      mScope: kAudioObjectPropertyScopeGlobal,
+      mElement: kAudioObjectPropertyElementMain,
+    }
+
+    const runSize = Buffer.alloc(4)
+    const runVal = Buffer.alloc(4)
+    const pidSize = Buffer.alloc(4)
+    const pidVal = Buffer.alloc(4)
+
+    for (let i = 0; i < processCount; i++) {
+      const processId = processBuf.readUInt32LE(i * 4)
+
+      runSize.writeUInt32LE(4)
+      runVal.writeUInt32LE(0)
+      if (api.getPropertyData(processId, IS_RUNNING_INPUT_ADDR, 0, null, runSize, runVal) !== 0) continue
+      if (runVal.readUInt32LE() === 0) continue
+
+      pidSize.writeUInt32LE(4)
+      pidVal.writeInt32LE(0)
+      if (api.getPropertyData(processId, PID_ADDR, 0, null, pidSize, pidVal) !== 0) continue
+      const pid = pidVal.readInt32LE()
+
+      if (pid <= 0 || pid === process.pid) continue
+
+      const name = friendlyName(resolveProcessName(pid))
+      if (name) return { appName: name, pid }
+    }
+  } catch {
+    // Pre-Sonoma or unexpected failure — fall through with nulls.
+  }
+
+  return result
+}
+
+// ---------------------------------------------------------------------------
 // State machine
 // ---------------------------------------------------------------------------
 
@@ -235,7 +372,7 @@ export function createMeetingDetector(
             timer = null
             if (stopped) return
             state = State.Active
-            emitter.emit('meeting-detected', undefined)
+            emitter.emit('meeting-detected', getAppUsingMic(api))
           }, debounceMs)
         }
         break

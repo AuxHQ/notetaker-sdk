@@ -93,8 +93,14 @@ export async function requestPermissions(
         audio: true,
         video: false,
       })
+      // Electron's loopback handler doesn't throw on macOS denial —
+      // it returns a stream whose audio track has readyState "ended"
+      // instead of "live". Check the track state to distinguish.
+      const tracks = stream.getAudioTracks()
+      const granted =
+        tracks.length > 0 && tracks[0]!.readyState === 'live'
       stream.getTracks().forEach((t) => t.stop())
-      cache.systemAudio = 'granted'
+      cache.systemAudio = granted ? 'granted' : 'denied'
     } catch {
       cache.systemAudio = 'denied'
     }
