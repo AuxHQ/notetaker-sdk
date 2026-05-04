@@ -416,7 +416,7 @@ export function createNoteTaker(config: NoteTakerConfig): NoteTakerInstance {
     )
 
     healthCheckTimer = setInterval(() => {
-      if (status !== 'recording' && status !== 'paused') return
+      if (status !== 'recording') return
       if (reconnecting) return
       const conn = connection
       if (!conn || !conn.isOpen) return
@@ -568,6 +568,7 @@ export function createNoteTaker(config: NoteTakerConfig): NoteTakerInstance {
   function resume(): void {
     if (status !== 'paused') return
     recorder?.resume()
+    connection?.ping()
     setStatus('recording')
   }
 
